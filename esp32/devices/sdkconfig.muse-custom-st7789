@@ -1,0 +1,63 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Custom ESP32-S3-DevKitC-1 with ST7789 240x240 SPI LCD, INMP441 I2S mic and
+# MAX98357A I2S speaker amp (see THIET_BI_DANG_DUNG.md).
+# 16 MB DIO flash, 8 MB octal PSRAM, native USB Serial/JTAG (303a:1001).
+# Load last, after sdkconfig.defaults and devices/sdkconfig.muse.
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_MUSE_DEVICE_MODEL_ID="muse-gadget-custom-st7789"
+CONFIG_MUSE_DEVICE_MODEL_NAME="ESP32-S3 Custom ST7789"
+CONFIG_MUSE_BOARD_CUSTOM_ST7789=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
+# BOOT button, active low (push-to-talk).
+CONFIG_HOMEHUB_BUTTON_GPIO=0
+
+# 16 MB DIO flash at 80 MHz, native USB-Serial/JTAG console.
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# 8 MB octal PSRAM at 40 MHz (80 MHz corrupts PSRAM TLS/lwIP buffers on this ESP32-S3 rev v0.2).
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_MODE_QUAD=n
+CONFIG_SPIRAM_SPEED_80M=n
+CONFIG_SPIRAM_SPEED_40M=y
+CONFIG_SPIRAM_MEMTEST=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=n
+CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=8
+CONFIG_LV_FONT_MONTSERRAT_12=y
+
+# Keep static avatar & audio buffers in PSRAM to leave internal SRAM for Wi-Fi/TLS/muse_vm.
+CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM=y
+
+# Full-screen wrapped replies on the 240x240 ST7789 + full Vietnamese diacritics.
+CONFIG_MUSE_SMALL_FULL_REPLY=y
+CONFIG_MUSE_LATIN_FONT=y
+
+# Automatically resend voice notes until Muse acknowledges them (5s/15s/30s/60s).
+CONFIG_MUSE_RESEND_NOTES=y
+
+# Lower default speaker volume (40%) to prevent 5V USB rail brownout from MAX98357A
+# while holding BOOT (GPIO 0), and disable auto-sleep (always-on display).
+CONFIG_MUSE_DEFAULT_VOLUME=40
+CONFIG_MUSE_DEFAULT_SLEEP_S=0

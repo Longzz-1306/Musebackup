@@ -1,0 +1,21 @@
+# Secrets & local SDK token (NEVER commit)
+sdkconfig.local
+**/sdkconfig.local
+
+# Build outputs & fetched ESP-IDF dependencies
+esp32/build/
+esp32/build-*/
+esp32/managed_components/
+esp32/dependencies.lock
+esp32/sdkconfig
+esp32/sdkconfig.old
+
+# Machine-specific local environment files
+eim_config.toml
+IDF_v6.0.3_Powershell.lnk
+
+# Python & OS artifacts
+**/__pycache__/
+*.pyc
+*.log
+.DS_Store
