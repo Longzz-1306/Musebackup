@@ -1416,8 +1416,8 @@ static bool can_record(void)
 #if CONFIG_MUSE_REALTIME_VOICE
 /* Calls: how far the speaker runs behind a write, and how long the mic stays
  * shut after Muse's voice stops (these boards have no echo cancellation). */
-#define CALL_SPEAKER_LAG_US 120000
-#define CALL_TAIL_US 300000
+#define CALL_SPEAKER_LAG_US 40000
+#define CALL_TAIL_US 120000
 #define CALL_END_WAIT_US (20LL * 1000000)   /* hung up: wait this long for the call to wind down */
 #define CALL_RELEASE_US 120000            /* bounded capture lag, as for voice notes */
 
@@ -1507,11 +1507,15 @@ static void run_call(bool ptt, size_t waking_chunks)
 {
     static int16_t out[MUSE_AUDIO_CHUNK];
     static const int16_t silence[MUSE_AUDIO_CHUNK];
-    char text[96] = "";
+    static char text[MUSE_CAPTION_MAX];
+    text[0] = '\0';
     call_ui_t c = { .ptt = ptt, .held = ptt, .input_epoch = s_press_input_epoch };
     muse_vc_gate_init(&c.gate, false, ptt ? 0 : CALL_TAIL_US);
     bool ended = false;
     int64_t caption_until = 0;
+#if CONFIG_MUSE_VOICE_SOFTWARE_AEC
+    int64_t aec_log_us = 0;
+#endif
 #if CONFIG_LV_USE_SNAPSHOT
     int64_t last_write = 0, longest_write_gap = 0;
     unsigned empty_during_speech = 0, write_errors = 0;
@@ -1526,6 +1530,7 @@ static void run_call(bool ptt, size_t waking_chunks)
         return;
     }
     muse_wakeword_set_ptt_turn(true);   /* a call pauses the runner like a recorded turn */
+    muse_wifi_keep_awake(true);
     muse_state_set_level(0);
     muse_state_set_progress(0);
     muse_state_set_caption("CONNECTING TO MUSE...");
@@ -1561,14 +1566,20 @@ static void run_call(bool ptt, size_t waking_chunks)
                 muse_state_set_caption("\"%s\"", text);
                 break;
             case MUSE_VOICE_CALL_EV_REPLY_START:
-            case MUSE_VOICE_CALL_EV_REPLY:
+                muse_state_set_caption("%s", "");
                 if (!ptt && c.live && !c.hung_up && !c.server_hold) {
                     /* Text can lead the first audible chunk. Give even a
                      * text-only phrase time to appear, independently of AEC. */
                     caption_until = now + 600000;
                     call_view(MUSE_VOICE_VIEW_SPEAKING);
                 }
-                if (ev == MUSE_VOICE_CALL_EV_REPLY) muse_state_set_caption("%s", text);
+                break;
+            case MUSE_VOICE_CALL_EV_REPLY:
+                muse_state_set_caption("%s", text);
+                if (!ptt && c.live && !c.hung_up && !c.server_hold) {
+                    caption_until = now + 600000;
+                    call_view(MUSE_VOICE_VIEW_SPEAKING);
+                }
                 break;
             case MUSE_VOICE_CALL_EV_HOLD:
                 caption_until = 0;
@@ -1640,7 +1651,9 @@ static void run_call(bool ptt, size_t waking_chunks)
             caption_until = 0;
             muse_vc_gate_flush(&c.gate, now);
         }
-        if (n) muse_vc_gate_playout(&c.gate, out, n, now, CALL_SPEAKER_LAG_US);
+        if (n && muse_settings_speaker_on() && !muse_motion_quiet()) {
+            muse_vc_gate_playout(&c.gate, out, n, now, CALL_SPEAKER_LAG_US);
+        }
         esp_err_t written = muse_audio_write(n ? out : silence, n ? n : MUSE_AUDIO_CHUNK);
 #if CONFIG_LV_USE_SNAPSHOT
         int64_t write_at = esp_timer_get_time();
@@ -1660,11 +1673,18 @@ static void run_call(bool ptt, size_t waking_chunks)
                           muse_settings_speaker_on() && !muse_motion_quiet() ? n : 0);
             if (clean_n && aec_mic) {
                 int16_t *clean = muse_aec_output(aec);
+                float clean_db = muse_audio_dbfs(clean, clean_n);
                 /* Below the near-end speech floor, a residual during
                  * playback should be silence to the server's voice detector. */
-                if (!muse_vc_gate_mic_open(&c.gate, now) &&
-                    muse_audio_dbfs(clean, clean_n) < -55.0f) {
-                    memset(clean, 0, clean_n * sizeof(int16_t));
+                if (!muse_vc_gate_mic_open(&c.gate, now)) {
+                    if (now - aec_log_us >= 1000000) {
+                        aec_log_us = now;
+                        ESP_LOGI(TAG, "aec playout: raw %.1f -> clean %.1f dBFS",
+                                 muse_audio_dbfs(s_chunk, MUSE_AUDIO_CHUNK), clean_db);
+                    }
+                    if (clean_db < -55.0f) {
+                        memset(clean, 0, clean_n * sizeof(int16_t));
+                    }
                 }
                 muse_voice_call_audio(clean, clean_n);
             }
@@ -1724,6 +1744,7 @@ static void run_call(bool ptt, size_t waking_chunks)
     }
     muse_audio_write(silence, MUSE_AUDIO_CHUNK);
     muse_wakeword_set_ptt_turn(false);
+    muse_wifi_keep_awake(false);
 #if CONFIG_MUSE_VOICE_SOFTWARE_AEC
     muse_aec_stop(aec);
 #endif
@@ -1987,7 +2008,13 @@ esp_err_t muse_voice_start(QueueHandle_t queue)
         return ESP_FAIL;
     }
     /* Stack in PSRAM if there is any (this task never writes flash) to spare internal RAM for Wi-Fi/BLE. */
-    if (xTaskCreatePinnedToCoreWithCaps(voice_task, "muse_voice", 6144, NULL, 6, NULL, MUSE_AUDIO_CORE,
+    const uint32_t voice_stack =
+#if CONFIG_MUSE_VOICE_SOFTWARE_AEC
+        10240;
+#else
+        6144;
+#endif
+    if (xTaskCreatePinnedToCoreWithCaps(voice_task, "muse_voice", voice_stack, NULL, 6, NULL, MUSE_AUDIO_CORE,
                                         MUSE_BIG_CAPS) != pdPASS) {
         /* Without the task nothing would ever rest the codecs, which
          * muse_audio_init() left open: on the Watcher that's ~33 mA. */

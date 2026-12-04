@@ -69,6 +69,9 @@
 #include "muse_app_view.h"
 #endif
 
+extern "C" {
+#include "muse_settings.h"
+}
 #include "muse_chat_priv.h"
 #include "muse_voice_call.h"
 #include "muse_voice_call_core.h"
@@ -97,7 +100,13 @@ static const char *TAG = "muse_call";
 #define MIC_PIECE 320
 #define QUIET_STEP_US (1000000LL * MIC_PIECE / MUSE_VC_MIC_RATE)   /* one piece of quiet: 20 ms */
 #define LINES_PER_POLL 8
+#if CONFIG_MUSE_SMALL_FULL_REPLY
+#define EV_TEXT 400
+#define CALL_CAPTION_PAGE 220
+#else
 #define EV_TEXT 72
+#define CALL_CAPTION_PAGE 32
+#endif
 #if CONFIG_MUSE_REALTIME_VOICE_GREETING
 #define GREETING true
 #else
@@ -232,6 +241,8 @@ static unsigned s_duplicate_audio, s_retired_audio;
 static uint32_t s_pcm_written;
 static std::atomic<uint32_t> s_spoken_frames{0};
 static uint32_t s_bad_lines, s_bad_audio, s_dropped_audio, s_frames_out;
+static int64_t s_last_audible_us;
+static bool s_reply_audio_logged;
 
 static int64_t now_us(void)
 {
@@ -285,6 +296,7 @@ static size_t s_caption_visible;
 static uint32_t s_word_at, s_word_last_spoken;
 static int64_t s_word_changed_us, s_word_due_us, s_last_pcm_us, s_last_text_us;
 static bool s_caption_final, s_caption_started;
+static bool s_caption_tft = false;   /* audio-only calls: keep TFT free of text redraws */
 /* Each group of eight transcript bytes carries a position in the 16 kHz
  * playback FIFO. An extra group covers an unaligned start after compaction. */
 static constexpr size_t CUE_BYTES = 8;
@@ -363,6 +375,17 @@ static void queue_caption(const char *text, bool final)
 static void reveal_caption(int64_t now)
 {
     if (s_caption_visible >= s_caption_size) return;
+#if CONFIG_MUSE_SMALL_FULL_REPLY
+    /* Small full-reply screens show live streaming text immediately instead of
+     * holding words back behind speaker lip-sync. */
+    s_caption_visible = s_caption_size;
+    return;
+#else
+    if (!muse_settings_speaker_on()) {
+        s_caption_visible = s_caption_size;
+        return;
+    }
+#endif
     uint32_t spoken = s_spoken_frames.load(std::memory_order_relaxed);
     if (spoken != s_word_last_spoken) {
         s_word_changed_us = now;
@@ -400,10 +423,10 @@ static size_t caption_page_end(size_t from)
 {
     size_t end = s_caption_visible;
     if (from < s_caption_response && s_caption_response < end) end = s_caption_response;
-    if (end - from <= 32) return end;
-    size_t cut = from + 32;
+    if (end - from <= CALL_CAPTION_PAGE) return end;
+    size_t cut = from + CALL_CAPTION_PAGE;
     while (cut > from && (s_caption_text[cut] & 0xc0) == 0x80) --cut;
-    if (cut == from) cut = from + 32;   /* not UTF-8: cut at 32 bytes */
+    if (cut == from) cut = from + CALL_CAPTION_PAGE;   /* not UTF-8: cut at page size */
     size_t word = cut;
     while (word > from && s_caption_text[word] != ' ' && s_caption_text[word] != '\n') --word;
     return word > from ? word : cut;
@@ -423,7 +446,7 @@ static void pump_caption(int64_t now)
         if (from == s_caption_visible) return;
         end = caption_page_end(from);
     }
-    char phrase[33];
+    char phrase[CALL_CAPTION_PAGE + 1];
     size_t n = end - from;
     memcpy(phrase, s_caption_text + from, n);
     phrase[n] = 0;
@@ -431,20 +454,41 @@ static void pump_caption(int64_t now)
     muse_vc_call_activity(&s_call, now);   /* a text-only reply may span the idle deadline */
     s_caption_read = end;
     s_caption_page = from;
-    s_caption_due = now + 160000;  /* keep the last word legible at a page break */
+#if CONFIG_MUSE_SMALL_FULL_REPLY
+    s_caption_due = now + 1500000;  /* 1.5 s hold before turning to the next full-screen page */
+#else
+    s_caption_due = now + 160000;   /* keep the last word legible at a page break */
+#endif
 }
 
 static void reply_caption(muse_vc_span_t raw, bool final)
 {
-    const char *text = decode_caption(raw);
     if (!s_ptt) {
+        if (!s_caption_tft) {
+            if (final && raw.n) {
+                const char *text = decode_caption(raw);
+                if (*text) {
+                    ESP_LOGI(TAG, "call reply (%u B): %.120s", (unsigned)strlen(text), text);
+                }
+            }
+            return;
+        }
+        const char *text = decode_caption(raw);
+        if (final && *text) {
+            ESP_LOGI(TAG, "call reply (%u B): %.120s", (unsigned)strlen(text), text);
+        }
         if (*text && !s_caption_started) {
             s_caption_started = emit(MUSE_VOICE_CALL_EV_REPLY_START, nullptr);
             s_word_changed_us = now_us();
+            if (s_caption_started) {
+                ESP_LOGI(TAG, "call reply start (+%d ms from live)", (int)((s_word_changed_us - s_call.live_us) / 1000));
+            }
         }
         queue_caption(text, final);
+        pump_caption(now_us());
         return;
     }
+    const char *text = decode_caption(raw);
     size_t n = strlen(text);
     if (!n) return;
     if (final || n >= sizeof(s_reply) - 1) s_reply[0] = 0;
@@ -645,10 +689,10 @@ static bool run(uint32_t acts, bool allow_stop_drain = true)
             strlcpy(why, muse_vc_end_caption(s_call.reason), sizeof(why));
         }
         ESP_LOGI(TAG, "call %s ended: %s after %.1fs; %u audio frames played, %u dropped, %u bad audio, "
-                      "%u bad lines, %u long lines skipped",
+                      "%u bad lines, %u long lines skipped, %u ms mic sent",
                  s_call.call_id, muse_vc_end_caption(s_call.reason), (now - s_call.start_us) / 1e6,
                  (unsigned)s_frames_out, (unsigned)s_dropped_audio, (unsigned)s_bad_audio, (unsigned)s_bad_lines,
-                 (unsigned)s_lines.skipped);
+                 (unsigned)s_lines.skipped, (unsigned)(s_up.sent * 1000ULL / MUSE_VC_WIRE_RATE));
         s_media_id = s_end_id = 0;
         emit(MUSE_VOICE_CALL_EV_ENDED, why);
     }
@@ -923,6 +967,8 @@ static bool take(uint32_t acts)
     if (acts & MUSE_VC_ACT_FLUSH) {
         if (!s_ptt) muse_vc_reply_gate_press(s_gate);
         s_flush_req.fetch_add(1);
+        s_last_audible_us = 0;
+        s_reply_audio_logged = false;
     }
     if (acts & MUSE_VC_ACT_HOLD) {
         ESP_LOGI(TAG, "input %s", s_call.held ? "held" : "resumed");
@@ -955,6 +1001,11 @@ static void play(const muse_vc_event_t &ev, int64_t now)
     }
     if (!ev.audio_rate_ok) {
         s_bad_audio++;
+        return;
+    }
+    if (!s_ptt && !muse_settings_speaker_on()) {
+        /* Speaker muted: skip base64 decode, 24->16 kHz resample, and s_out
+         * queuing so hatch_task stays free for 1:1 uplink and instant captions. */
         return;
     }
     if (!s_ptt && s_flush_req.load() != s_flush_ack.load()) {
@@ -996,6 +1047,20 @@ static void play(const muse_vc_event_t &ev, int64_t now)
     if (audible) {
         if (!s_ptt) s_format = format;
         muse_vc_call_activity(&s_call, now);
+    }
+    if (!s_ptt) {
+        if (audible) {
+            s_last_audible_us = now;
+            if (!s_reply_audio_logged) {
+                s_reply_audio_logged = true;
+                ESP_LOGI(TAG, "call audio start (queued=%u ms)",
+                         (unsigned)(xStreamBufferBytesAvailable(s_out) / (MUSE_VC_MIC_RATE * 2 / 1000)));
+            }
+        } else if (!s_last_audible_us || now - s_last_audible_us > 400000) {
+            /* Drop idle silent keepalives so s_out never builds a silence backlog
+             * ahead of Muse's next spoken reply (400 ms grace preserves word pauses). */
+            return;
+        }
     }
     size_t bytes = (size_t)n * sizeof(int16_t);
     if (!bytes) {
@@ -1047,7 +1112,15 @@ static void on_line(void *ctx, const char *line, size_t len)
     /* In a push-to-talk call, reply captions only while Muse answers the last hold. */
     bool captions = !s_ptt || muse_vc_reply_gate_captions(s_gate);
     switch (ev.kind) {
+    case MUSE_VC_EV_SPEECH_STARTED:
+        ESP_LOGI(TAG, "call speech_started");
+        break;
+    case MUSE_VC_EV_SPEECH_STOPPED:
+        ESP_LOGI(TAG, "call speech_stopped");
+        break;
     case MUSE_VC_EV_RESPONSE_CREATED:
+        s_reply_audio_logged = false;
+        ESP_LOGI(TAG, "call response_created");
         drop_caption_prefix(s_caption_read);
         s_caption_response = s_caption_size;
         s_caption_skipped = 0;
@@ -1074,7 +1147,12 @@ static void on_line(void *ctx, const char *line, size_t len)
         if (before) {
             char heard[EV_TEXT];
             muse_hatch_tail_words(decode_caption(ev.text), heard, sizeof(heard));
-            if (heard[0]) emit(MUSE_VOICE_CALL_EV_HEARD, heard);
+            if (heard[0]) {
+                ESP_LOGI(TAG, "call heard: %s", heard);
+                if (s_caption_tft) {
+                    emit(MUSE_VOICE_CALL_EV_HEARD, heard);
+                }
+            }
         }
         break;
     case MUSE_VC_EV_RESPONSE_DONE: {
@@ -1296,6 +1374,8 @@ static bool begin_call(uint32_t gen)
     s_drop = false;
     s_end_was_sent = s_end_final = false;
     s_bad_lines = s_bad_audio = s_dropped_audio = s_frames_out = 0;
+    s_last_audible_us = 0;
+    s_reply_audio_logged = false;
     char path[96];
     snprintf(path, sizeof(path), "/voice/realtime?call_id=%s", id);
     s_media_id = muse_session_call_open(true, path, "application/x-ndjson; charset=utf-8", admission, false);
@@ -1749,9 +1829,8 @@ extern "C" size_t muse_voice_call_read_paced(int16_t *pcm, size_t frames, bool *
     } else if (v_buffering) {
         int64_t now = now_us();
         if (!v_first_sample) v_first_sample = now;
-        /* Three 20 ms blocks absorb a short delivery gap. A final short
-         * packet is released at the deadline even if nothing follows it. */
-        v_buffering = available < MUSE_VC_MIC_RATE * 60 / 1000 && now - v_first_sample < 60000;
+        /* One 10 ms cushion absorbs minor jitter while keeping reply onset instant. */
+        v_buffering = available < MUSE_VC_MIC_RATE * 10 / 1000 && now - v_first_sample < 10000;
     }
     if (v_buffering) {
         *flushed = false;

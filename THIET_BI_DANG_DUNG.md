@@ -76,8 +76,8 @@ Tài liệu tổng hợp thông số kỹ thuật, sơ đồ nối chân và c�
 | **BCLK** | Bit Clock (`I2S_BCLK`) | **GPIO 42** | Dùng chung với chân `SCK` của mic |
 | **LRC** | Word Select (`I2S_WS`) | **GPIO 2** | Dùng chung với chân `WS` của mic |
 | **DIN** | Dữ liệu phát (`I2S_DOUT`) | **GPIO 41** | Dữ liệu âm thanh từ ESP32 ra loa |
-| **GAIN** | Độ lợi khuếch đại | **GND** hoặc để trống | Để trống = 9 dB; Nối GND = 12 dB |
-| **SD_MODE** | Bật/tắt khuếch đại | **Để trống** | Mặc định tự bật |
+| **GAIN** | Độ lợi khuếch đại | **GPIO 40** | Firmware kéo `LOW` = **+12 dB** (an toàn cho cả `Vin 5V` và `3.3V`) |
+| **SD / SD_MODE** | Bật/tắt khuếch đại | **GPIO 39** | Firmware kéo `HIGH (3.3V)` khi bật loa, kéo `LOW` khi ngủ/tắt nguồn |
 
 ---
 
@@ -95,6 +95,8 @@ Tài liệu tổng hợp thông số kỹ thuật, sơ đồ nối chân và c�
 | **GPIO 11** | Màn hình ST7789 (`SDA`) | SPI MOSI |
 | **GPIO 12** | Màn hình ST7789 (`SCL`) | SPI SCLK |
 | **GPIO 38** | LED RGB tích hợp | Đèn báo trạng thái |
+| **GPIO 39** | Loa MAX98357A (`SD`) | Bật/tắt mạch khuếch đại (`HIGH` = bật) |
+| **GPIO 40** | Loa MAX98357A (`GAIN`) | Chọn độ lợi `+12 dB` (`LOW`) |
 | **GPIO 41** | Loa MAX98357A (`DIN`) | I2S Data Out (Phát loa) |
 | **GPIO 42** | Micro (`SCK`) + Loa (`BCLK`) | I2S Bit Clock (Dùng chung) |
 

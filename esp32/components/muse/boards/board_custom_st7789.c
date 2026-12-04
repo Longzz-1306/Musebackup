@@ -65,13 +65,16 @@ static const char *TAG = "board";
 #define I2S_WS GPIO_NUM_2
 #define I2S_DOUT GPIO_NUM_41
 #define I2S_DIN GPIO_NUM_1
+#define AMP_GAIN GPIO_NUM_40 /* MAX98357A GAIN: LOW = +12 dB (floating = +9 dB) */
+#define AMP_SD GPIO_NUM_39   /* MAX98357A SD_MODE: HIGH = active, LOW = shutdown */
 
 /* Button: onboard BOOT button (active low) */
 #define TALK_GPIO GPIO_NUM_0
 
-/* INMP441 is about -26 dBFS at 94 dB SPL; Muse's default 30 dB gain matches
- * the ES8311 boards without extra offset. */
-#define MIC_GAIN_OFFSET_DB 0
+/* INMP441 room noise hits -14 dBFS at 30 dB software gain, keeping realtime
+ * call VAD stuck in speech_started; a 15 dB offset lands default 30 dB at
+ * 15 dB effective gain (clean ~-28 dBFS floor for crisp server VAD endpointing). */
+#define MIC_GAIN_OFFSET_DB 15
 
 static esp_lcd_panel_handle_t s_panel;
 static muse_gpio_button_t s_talk;
@@ -248,9 +251,16 @@ static void set_mic_gain(esp_codec_dev_handle_t mic, int db)
     s_mic_gain_q8 = (int)(256.0f * powf(10.0f, (db - MIC_GAIN_OFFSET_DB) / 20.0f));
 }
 
+static void audio_power(bool on)
+{
+    gpio_set_level(AMP_SD, on ? 1 : 0);
+}
+
 static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t *mic)
 {
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+    chan_cfg.dma_desc_num = 4;
+    chan_cfg.dma_frame_num = 160; /* 10 ms/desc -> 40 ms TX/RX ring (down from default 6x240 = 90 ms) */
     chan_cfg.auto_clear = true;
     ESP_RETURN_ON_ERROR(i2s_new_channel(&chan_cfg, &s_tx, &s_rx), TAG, "i2s channel");
 
@@ -274,6 +284,18 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
     ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(s_rx, &std_cfg), TAG, "i2s rx");
     ESP_RETURN_ON_ERROR(i2s_channel_enable(s_tx), TAG, "i2s tx on");
     ESP_RETURN_ON_ERROR(i2s_channel_enable(s_rx), TAG, "i2s rx on");
+
+    const gpio_config_t amp_cfg = {
+        .pin_bit_mask = (1ULL << AMP_GAIN) | (1ULL << AMP_SD),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_RETURN_ON_ERROR(gpio_config(&amp_cfg), TAG, "amp gpio");
+    gpio_set_level(AMP_GAIN, 0); /* LOW = +12 dB gain (safe for both 3.3V and 5V Vin) */
+    audio_power(true);           /* HIGH = 3.3V, forces MAX98357A active */
+    ESP_LOGI(TAG, "amp: MAX98357A SD=GPIO%d (ON), GAIN=GPIO%d (LOW, 12 dB)", AMP_SD, AMP_GAIN);
 
     static const audio_codec_data_if_t spk_if = { .enable = data_enable, .write = spk_write };
     static const audio_codec_data_if_t mic_if = { .enable = data_enable, .read = mic_read };
@@ -307,6 +329,7 @@ static esp_err_t read_power(muse_power_t *out)
 static esp_err_t power_off(void)
 {
     set_brightness(0);
+    audio_power(false);
     esp_lcd_panel_disp_on_off(s_panel, false);
     while (gpio_get_level(TALK_GPIO) == 0) {
         vTaskDelay(pdMS_TO_TICKS(20));
@@ -336,6 +359,7 @@ static const muse_board_t s_board = {
     .audio_init = audio_init,
     .mic_slot = 0, /* INMP441 with L/R to GND: left slot */
     .set_mic_gain = set_mic_gain,
+    .audio_power = audio_power,
     .poll_buttons = poll_buttons,
     .wait_buttons = wait_buttons,
     .read_power = read_power,

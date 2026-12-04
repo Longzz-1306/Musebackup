@@ -461,9 +461,13 @@ static bool read_all(esp_tls_t *tls, uint8_t *buf, size_t len)
     return true;
 }
 
-static bool ws_send_binary(esp_tls_t *tls, const uint8_t *payload, size_t len)
+static constexpr size_t WS_HEADROOM = 14;
+
+/* Sends payload masked in-place in one TLS record. payload must have
+ * WS_HEADROOM bytes of writable headroom directly before it. */
+static bool ws_send_frame_inplace(esp_tls_t *tls, uint8_t *payload, size_t len)
 {
-    uint8_t hdr[14];
+    uint8_t hdr[WS_HEADROOM];
     size_t hl;
     hdr[0] = 0x82;   /* FIN | binary */
     if (len < 126) {
@@ -484,22 +488,13 @@ static bool ws_send_binary(esp_tls_t *tls, const uint8_t *payload, size_t len)
     uint32_t key = esp_random();
     memcpy(hdr + hl, &key, 4);
     hl += 4;
-    if (!write_all(tls, hdr, hl)) {
-        return false;
-    }
     const uint8_t *mk = reinterpret_cast<const uint8_t *>(&key);
-    uint8_t chunk[512];
-    for (size_t off = 0; off < len;) {
-        size_t n = len - off < sizeof(chunk) ? len - off : sizeof(chunk);
-        for (size_t i = 0; i < n; i++) {
-            chunk[i] = payload[off + i] ^ mk[(off + i) & 3];
-        }
-        if (!write_all(tls, chunk, n)) {
-            return false;
-        }
-        off += n;
+    for (size_t i = 0; i < len; i++) {
+        payload[i] ^= mk[i & 3];
     }
-    return true;
+    uint8_t *frame = payload - hl;
+    memcpy(frame, hdr, hl);
+    return write_all(tls, frame, hl + len);
 }
 
 static bool ws_send_ping(esp_tls_t *tls)
@@ -584,11 +579,11 @@ static ssize_t ws_recv(esp_tls_t *tls, uint8_t *buf, size_t cap, bool wait)
         return -1;
     }
     if (opcode == 0x9) {
-        uint8_t pong[6] = { 0x8A, (uint8_t)(0x80 | plen), 0, 0, 0, 0 };   /* mask key 0 */
-        write_all(tls, pong, sizeof(pong));
+        uint8_t pong[6 + 125] = { 0x8A, (uint8_t)(0x80 | plen), 0, 0, 0, 0 };   /* mask key 0 */
         if (plen) {
-            write_all(tls, buf, plen);
+            memcpy(pong + 6, buf, plen);
         }
+        write_all(tls, pong, 6 + plen);
         return -3;
     }
     if (opcode == 0xA) {
@@ -689,9 +684,9 @@ static int ws_upgrade(esp_tls_t *tls, const char *vm_id, const char *token)
 
 static bool noise_handshake(conn_t *c)
 {
-    ByteSpan out(c->ws, ClientSession::kMaxOutboundWebSocketPayloadSize);
+    ByteSpan out(c->ws + WS_HEADROOM, ClientSession::kMaxOutboundWebSocketPayloadSize);
     auto m1 = c->session->WriteHandshakeMessage1(out);
-    if (!m1.ok() || !ws_send_binary(c->tls, c->ws, m1.size())) {
+    if (!m1.ok() || !ws_send_frame_inplace(c->tls, c->ws + WS_HEADROOM, m1.size())) {
         ESP_LOGE(TAG, "handshake msg1 failed");
         return false;
     }
@@ -709,7 +704,7 @@ static bool noise_handshake(conn_t *c)
     }
     /* The owner's msg3 payload is an empty protobuf; the bearer header authenticated us. */
     auto m3 = c->session->WriteHandshakeMessage3(ConstByteSpan(), out);
-    if (!m3.ok() || !ws_send_binary(c->tls, c->ws, m3.size())) {
+    if (!m3.ok() || !ws_send_frame_inplace(c->tls, c->ws + WS_HEADROOM, m3.size())) {
         ESP_LOGE(TAG, "handshake msg3 failed");
         return false;
     }
@@ -720,8 +715,8 @@ static bool flush_outbound(conn_t *c)
 {
     while (c->session->HasOutboundWebSocketPayload()) {
         auto r = c->session->WriteNextOutboundWebSocketPayload(
-            ByteSpan(c->ws, ClientSession::kMaxOutboundWebSocketPayloadSize));
-        if (!r.ok() || !ws_send_binary(c->tls, c->ws, r.size())) {
+            ByteSpan(c->ws + WS_HEADROOM, ClientSession::kMaxOutboundWebSocketPayloadSize));
+        if (!r.ok() || !ws_send_frame_inplace(c->tls, c->ws + WS_HEADROOM, r.size())) {
             ESP_LOGE(TAG, "send failed");
             return false;
         }
@@ -997,6 +992,12 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
              cfg.client_session ? ", last session offered" : "");
     tls_resume_keep(c.tls);
 #endif
+    {
+        int fd = -1, one = 1;
+        if (esp_tls_get_conn_sockfd(c.tls, &fd) == ESP_OK && fd >= 0) {
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        }
+    }
     int status = ws_upgrade(c.tls, s_vm.vm_id, s_vm.vm_token);
     *http_status = status;
     if (status != 101) {
@@ -1012,7 +1013,7 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
     c.crypto = mem ? new (mem) PsaCryptoBackend() : nullptr;
     mem = c.crypto ? psram_alloc(sizeof(ClientSession)) : nullptr;
     c.session = mem ? new (mem) ClientSession(*c.crypto) : nullptr;
-    c.ws = static_cast<uint8_t *>(psram_alloc(ClientSession::kMaxOutboundWebSocketPayloadSize));
+    c.ws = static_cast<uint8_t *>(psram_alloc(WS_HEADROOM + ClientSession::kMaxOutboundWebSocketPayloadSize));
     c.rx = static_cast<uint8_t *>(psram_alloc(SCRATCH));
     c.tf = static_cast<uint8_t *>(psram_alloc(SCRATCH));
     c.sr = static_cast<uint8_t *>(psram_alloc(SCRATCH));
@@ -2617,7 +2618,14 @@ static bool on_frame(const DecodedServiceFrame &f)
 static bool poll_socket(void)
 {
     static HeaderView hdrs[16];
-    for (int budget = 0; budget < 8; budget++) {
+#if CONFIG_MUSE_REALTIME_VOICE
+    bool in_call = muse_voice_call_busy();
+    int limit = in_call ? 16 : 8;
+    int64_t t0 = in_call ? now_us() : 0;
+#else
+    int limit = 8;
+#endif
+    for (int budget = 0; budget < limit; budget++) {
         /* Hold off while the MP3 buffer is nearly full: TCP pushes back on the VM. */
         if (s_turn.tts_msg >= 0 && MP3_BUF - s_turn.mp3_len < MP3_POLL_ROOM) {
             return true;
@@ -2653,6 +2661,11 @@ static bool poll_socket(void)
         if (!s_connected) {
             return false;   /* a handler hit a send failure */
         }
+#if CONFIG_MUSE_REALTIME_VOICE
+        if (in_call && budget >= 1 && now_us() - t0 >= 25000) {
+            break;
+        }
+#endif
     }
     return true;
 }
@@ -2816,7 +2829,7 @@ static void hatch_task(void *arg)
          * Resting unconnected, Wi-Fi may nap (muse_wifi_nap): wait for a
          * turn or for waking (CMD_WAKE) instead of watching it. A call
          * wakes it too. */
-        int wait_ms = call_busy() ? 2
+        int wait_ms = call_busy() ? 1
                       : !s_connected ? (s_resting ? -1 : 200)
                       : s_turn.phase != P_IDLE ? 2
                       : s_resting ? 500 : 20;

@@ -348,8 +348,10 @@ void muse_audio_loopback_test(int volume)
 
     for (size_t g = 0; g < sizeof(gains) / sizeof(gains[0]); g++) {
         muse_audio_set_mic_gain(gains[g]);
-        char line[256];
-        int len = snprintf(line, sizeof(line), "gain %2d:", gains[g]);
+        char line[384];
+        int len = 0;
+        int n0 = snprintf(line, sizeof(line), "gain %2d:", gains[g]);
+        if (n0 > 0) len = n0 < (int)sizeof(line) ? n0 : (int)sizeof(line) - 1;
         int peak = 0;
         /* Silence first for the noise floor, then each tone. */
         for (int t = -1; t < (int)(sizeof(freqs) / sizeof(freqs[0])); t++) {
@@ -379,11 +381,13 @@ void muse_audio_loopback_test(int volume)
                     sl += (double)cap[2 * i] * cap[2 * i];
                     sr += (double)cap[2 * i + 1] * cap[2 * i + 1];
                 }
-                len += snprintf(line + len, sizeof(line) - len, " floor %.0f/%.0f |", to_db(sl / got), to_db(sr / got));
+                int nw = snprintf(line + len, sizeof(line) - len, " floor %.0f/%.0f |", to_db(sl / got), to_db(sr / got));
+                if (nw > 0) len += (len + nw < (int)sizeof(line)) ? nw : (int)sizeof(line) - 1 - len;
                 peak = 0;
             } else {
-                len += snprintf(line + len, sizeof(line) - len, " %.0f:%.0f/%.0f", f,
-                                tone_db(cap, 0, got, f), tone_db(cap, 1, got, f));
+                int nw = snprintf(line + len, sizeof(line) - len, " %.0f:%.0f/%.0f", f,
+                                  tone_db(cap, 0, got, f), tone_db(cap, 1, got, f));
+                if (nw > 0) len += (len + nw < (int)sizeof(line)) ? nw : (int)sizeof(line) - 1 - len;
             }
         }
         ESP_LOGI(TAG, "%s | peak %.1f dBFS", line, 20.0 * log10((peak + 1) / 32768.0));

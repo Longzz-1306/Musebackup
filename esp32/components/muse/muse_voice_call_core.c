@@ -674,12 +674,19 @@ bool muse_vc_parse_event(const char *line, size_t len, muse_vc_event_t *ev)
             ev->kind = MUSE_VC_EV_HOLD;
             ev->held = k == MUSE_VC_J_TRUE;
         }
-    } else if (span_is(type, "response.output_audio_transcript.delta")) {
+    } else if (span_is(type, "response.output_audio_transcript.delta") ||
+               span_is(type, "response.audio_transcript.delta") ||
+               span_is(type, "response.output_text.delta") ||
+               span_is(type, "response.text.delta")) {
         if (get_string(line, len, "delta", &ev->text)) {
             ev->kind = MUSE_VC_EV_REPLY_TEXT;
         }
-    } else if (span_is(type, "response.output_audio_transcript.done")) {
-        if (get_string(line, len, "transcript", &ev->text)) {
+    } else if (span_is(type, "response.output_audio_transcript.done") ||
+               span_is(type, "response.audio_transcript.done") ||
+               span_is(type, "response.output_text.done") ||
+               span_is(type, "response.text.done")) {
+        if (get_string(line, len, "transcript", &ev->text) ||
+            get_string(line, len, "text", &ev->text)) {
             ev->kind = MUSE_VC_EV_REPLY_DONE;
         }
     } else if (span_is(type, "conversation.item.input_audio_transcription.completed")) {

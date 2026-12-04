@@ -2675,7 +2675,8 @@ static void update_status(muse_mode_t mode, float now) {
 #if CONFIG_MUSE_SMALL_FULL_REPLY
   if (s_small && !s_long) {
     apply_text_size();
-    set_full_reply(s_caption_shown && mode == MUSE_MODE_SPEAKING);
+    set_full_reply(!muse_voice_in_call() && s_caption_shown &&
+                   mode == MUSE_MODE_SPEAKING);
   }
 #endif
   update_power(now);
