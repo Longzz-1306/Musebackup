@@ -1516,10 +1516,8 @@ static void run_call(bool ptt, size_t waking_chunks)
 #if CONFIG_MUSE_VOICE_SOFTWARE_AEC
     int64_t aec_log_us = 0, aec_drop_log_us = 0;
 #endif
-#if CONFIG_LV_USE_SNAPSHOT
-    int64_t last_write = 0, longest_write_gap = 0;
+    int64_t last_write = 0, longest_write_gap = 0, longest_loop_gap = 0;
     unsigned empty_during_speech = 0, write_errors = 0;
-#endif
     atomic_store(&s_ptt_call, ptt);
     call_view(MUSE_VOICE_VIEW_CONNECTING);
     muse_input_clear_call_pending(s_press_mark);
@@ -1655,15 +1653,12 @@ static void run_call(bool ptt, size_t waking_chunks)
             muse_vc_gate_playout(&c.gate, out, n, now, CALL_SPEAKER_LAG_US);
         }
         esp_err_t written = muse_audio_write(n ? out : silence, n ? n : MUSE_AUDIO_CHUNK);
-#if CONFIG_LV_USE_SNAPSHOT
         int64_t write_at = esp_timer_get_time();
+        if (last_write && write_at - last_write > longest_loop_gap) longest_loop_gap = write_at - last_write;
         if (last_write && n && write_at - last_write > longest_write_gap) longest_write_gap = write_at - last_write;
         if (!n && !c.hung_up && !muse_vc_gate_mic_open(&c.gate, now)) ++empty_during_speech;
         if (written != ESP_OK) ++write_errors;
         last_write = write_at;
-#else
-        (void)written;
-#endif
 #if CONFIG_MUSE_VOICE_SOFTWARE_AEC
         if (aec) {
             /* Advance the reference even when a mic read fails; otherwise
@@ -1718,10 +1713,9 @@ static void run_call(bool ptt, size_t waking_chunks)
         else if (ptt && status.reply_lost) muse_state_set_caption("REPLY MISSED - HOLD TO TRY AGAIN");
         if (c.hung_up && now > c.give_up) break;
     }
-#if CONFIG_LV_USE_SNAPSHOT
-    ESP_LOGI(TAG, "playback timing: longest_write_gap_ms=%u empty_in_tail=%u write_errors=%u",
-             (unsigned)(longest_write_gap / 1000), empty_during_speech, write_errors);
-#endif
+    ESP_LOGI(TAG, "playback timing: longest_loop_ms=%u longest_write_gap_ms=%u empty_in_tail=%u write_errors=%u",
+             (unsigned)(longest_loop_gap / 1000), (unsigned)(longest_write_gap / 1000),
+             empty_during_speech, write_errors);
     finish_release(&c);
     /* ENDED closes the network, not the speaker queue. Drain its bounded
      * tail without reopening the mic; a new press only interrupts this tail. */
@@ -2017,7 +2011,7 @@ esp_err_t muse_voice_start(QueueHandle_t queue)
 #else
         6144;
 #endif
-    if (xTaskCreatePinnedToCoreWithCaps(voice_task, "muse_voice", voice_stack, NULL, 6, NULL, MUSE_AUDIO_CORE,
+    if (xTaskCreatePinnedToCoreWithCaps(voice_task, "muse_voice", voice_stack, NULL, 7, NULL, MUSE_AUDIO_CORE,
                                         MUSE_BIG_CAPS) != pdPASS) {
         /* Without the task nothing would ever rest the codecs, which
          * muse_audio_init() left open: on the Watcher that's ~33 mA. */

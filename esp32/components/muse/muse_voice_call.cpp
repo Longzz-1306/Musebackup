@@ -1829,8 +1829,8 @@ extern "C" size_t muse_voice_call_read_paced(int16_t *pcm, size_t frames, bool *
     } else if (v_buffering) {
         int64_t now = now_us();
         if (!v_first_sample) v_first_sample = now;
-        /* One 10 ms cushion absorbs minor jitter while keeping reply onset instant. */
-        v_buffering = available < MUSE_VC_MIC_RATE * 10 / 1000 && now - v_first_sample < 10000;
+        /* A 60 ms cushion prevents zero-padded 20 ms chunks from clicking at reply onset. */
+        v_buffering = available < MUSE_VC_MIC_RATE * 60 / 1000 && now - v_first_sample < 60000;
     }
     if (v_buffering) {
         *flushed = false;
