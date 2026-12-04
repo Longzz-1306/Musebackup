@@ -57,9 +57,9 @@ CONFIG_MUSE_LATIN_FONT=y
 # Automatically resend voice notes until Muse acknowledges them (5s/15s/30s/60s).
 CONFIG_MUSE_RESEND_NOTES=y
 
-# Lower default speaker volume (40%) to prevent 5V USB rail brownout from MAX98357A
-# while holding BOOT (GPIO 0), and disable auto-sleep (always-on display).
-CONFIG_MUSE_DEFAULT_VOLUME=40
+# Max default speaker volume (100%) and disable auto-sleep (always-on display).
+# Uses stable 5V power; MAX98357A GAIN GPIO40=LOW (+12 dB) is already max GPIO gain.
+CONFIG_MUSE_DEFAULT_VOLUME=100
 CONFIG_MUSE_DEFAULT_SLEEP_S=0
 
 # Live realtime voice calls with Muse (tap BOOT to call/hang up; hold BOOT for voice note).
@@ -68,8 +68,9 @@ CONFIG_MUSE_REALTIME_VOICE_IDLE_S=300
 CONFIG_MUSE_REALTIME_VOICE_MAX_S=7200
 CONFIG_MUSE_REALTIME_VOICE_GREETING=n
 
-# Cap Wi-Fi TX power to 13 dBm (~20 mW) to avoid USB/hub brownouts during phy_init/auth.
-CONFIG_ESP_PHY_MAX_WIFI_TX_POWER=13
+# Cap Wi-Fi TX power to 10 dBm (~10 mW) and enable adaptive reduction to avoid USB/hub brownouts during phy_init.
+CONFIG_ESP_PHY_MAX_WIFI_TX_POWER=10
+CONFIG_ESP_PHY_REDUCE_TX_POWER=y
 
 # Hardware AES DMA + cached 8-bit GHASH with static 2 KB internal bounce buffer
 # (eliminates ~28 ms/frame software AES-GCM CPU saturation during realtime voice calls).
@@ -85,4 +86,4 @@ CONFIG_HOMEHUB_FAST_GCM_BOUNCE_BYTES=2048
 # With 4x160 (40 ms) I2S DMA, 1 chunk (20 ms) keeps acoustic echo causally inside
 # ESP-SR's 128 ms (filter_length=4) adaptive filter window.
 CONFIG_MUSE_VOICE_SOFTWARE_AEC=y
-CONFIG_MUSE_VOICE_AEC_REF_DELAY_CHUNKS=1
+CONFIG_MUSE_VOICE_AEC_REF_DELAY_CHUNKS=2

@@ -84,6 +84,19 @@ static int32_t s_mic_dc[2]; /* each slot's zero level, x256 */
 
 static esp_err_t init(void)
 {
+    /* Quiesce LCD backlight and MAX98357A before Wi-Fi phy_init calibration
+     * to prevent USB/hub brownouts at boot. */
+    const gpio_config_t boot_pwr = {
+        .pin_bit_mask = (1ULL << LCD_BL) | (1ULL << AMP_SD),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&boot_pwr);
+    gpio_set_level(LCD_BL, 0);
+    gpio_set_level(AMP_SD, 0);
+
     ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_talk, TALK_GPIO), TAG, "boot button");
     /* Held at reset to get here from the bootloader; don't count that as a press. */
     s_talk.pressed = gpio_get_level(TALK_GPIO) == 0;
@@ -221,25 +234,53 @@ static int data_enable(const audio_codec_data_if_t *h, esp_codec_dev_type_t type
 static int spk_write(const audio_codec_data_if_t *h, uint8_t *data, int size)
 {
     (void)h;
-    size_t wrote = 0;
-    return i2s_channel_write(s_tx, data, size, &wrote, pdMS_TO_TICKS(1000)) == ESP_OK && wrote == (size_t)size
-               ? ESP_CODEC_DEV_OK
-               : ESP_CODEC_DEV_WRITE_FAIL;
+    if (size < 0 || (size & 1)) {
+        return ESP_CODEC_DEV_WRITE_FAIL;
+    }
+    const int16_t *in = (const int16_t *)data;
+    int samples = size / 2;
+    int32_t buf[256];
+    while (samples > 0) {
+        int n = samples > 256 ? 256 : samples;
+        for (int i = 0; i < n; i++) {
+            buf[i] = ((int32_t)in[i]) << 16;
+        }
+        size_t wrote = 0;
+        size_t bytes = (size_t)n * sizeof(int32_t);
+        if (i2s_channel_write(s_tx, buf, bytes, &wrote, pdMS_TO_TICKS(1000)) != ESP_OK || wrote != bytes) {
+            return ESP_CODEC_DEV_WRITE_FAIL;
+        }
+        in += n;
+        samples -= n;
+    }
+    return ESP_CODEC_DEV_OK;
 }
 
 static int mic_read(const audio_codec_data_if_t *h, uint8_t *data, int size)
 {
     (void)h;
-    size_t got;
-    if (i2s_channel_read(s_rx, data, size, &got, pdMS_TO_TICKS(1000)) != ESP_OK || got != (size_t)size) {
+    if (size < 0 || (size & 3)) {
         return ESP_CODEC_DEV_READ_FAIL;
     }
-    int16_t *s = (int16_t *)data;
-    for (int i = 0; i < size / 2; i++) {
-        int32_t *dc = &s_mic_dc[i & 1];
-        *dc += (s[i] * 256 - *dc) >> 8;
-        int v = (s[i] - (*dc >> 8)) * s_mic_gain_q8 >> 8;
-        s[i] = v > INT16_MAX ? INT16_MAX : v < INT16_MIN ? INT16_MIN : v;
+    int16_t *out = (int16_t *)data;
+    int samples = size / 2;
+    int32_t buf[256];
+    while (samples > 0) {
+        int n = samples > 256 ? 256 : samples;
+        size_t got = 0;
+        size_t bytes = (size_t)n * sizeof(int32_t);
+        if (i2s_channel_read(s_rx, buf, bytes, &got, pdMS_TO_TICKS(1000)) != ESP_OK || got != bytes) {
+            return ESP_CODEC_DEV_READ_FAIL;
+        }
+        for (int i = 0; i < n; i++) {
+            int32_t raw = buf[i] >> 16;
+            int32_t *dc = &s_mic_dc[i & 1];
+            *dc += (raw * 256 - *dc) >> 8;
+            int v = (raw - (*dc >> 8)) * s_mic_gain_q8 >> 8;
+            out[i] = v > INT16_MAX ? INT16_MAX : v < INT16_MIN ? INT16_MIN : v;
+        }
+        out += n;
+        samples -= n;
     }
     return ESP_CODEC_DEV_OK;
 }
@@ -259,14 +300,14 @@ static void audio_power(bool on)
 static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t *mic)
 {
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num = 4;
-    chan_cfg.dma_frame_num = 160; /* 10 ms/desc -> 40 ms TX/RX ring (down from default 6x240 = 90 ms) */
+    chan_cfg.dma_desc_num = 6;
+    chan_cfg.dma_frame_num = 160; /* 10 ms/desc -> 60 ms TX/RX ring */
     chan_cfg.auto_clear = true;
     ESP_RETURN_ON_ERROR(i2s_new_channel(&chan_cfg, &s_tx, &s_rx), TAG, "i2s channel");
 
     i2s_std_config_t std_cfg = {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(MUSE_AUDIO_RATE),
-        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO),
         .gpio_cfg = {
             .mclk = I2S_GPIO_UNUSED,
             .bclk = I2S_BCLK,
@@ -275,10 +316,7 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
             .din = I2S_DIN,
         },
     };
-    /* 32-bit slots (64 clocks per frame) required by INMP441; MAX98357A
-     * accepts them too. Each 16-bit sample occupies the top 16 bits of its slot. */
-    std_cfg.slot_cfg.slot_bit_width = I2S_SLOT_BIT_WIDTH_32BIT;
-    std_cfg.slot_cfg.ws_width = 32;
+    std_cfg.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_512; /* MCLK/BCLK = 8 (safely >= 4 for full-duplex RX slave) */
 
     ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(s_tx, &std_cfg), TAG, "i2s tx");
     ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(s_rx, &std_cfg), TAG, "i2s rx");

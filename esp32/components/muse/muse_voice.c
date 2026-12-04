@@ -1416,7 +1416,7 @@ static bool can_record(void)
 #if CONFIG_MUSE_REALTIME_VOICE
 /* Calls: how far the speaker runs behind a write, and how long the mic stays
  * shut after Muse's voice stops (these boards have no echo cancellation). */
-#define CALL_SPEAKER_LAG_US 40000
+#define CALL_SPEAKER_LAG_US 60000
 #define CALL_TAIL_US 120000
 #define CALL_END_WAIT_US (20LL * 1000000)   /* hung up: wait this long for the call to wind down */
 #define CALL_RELEASE_US 120000            /* bounded capture lag, as for voice notes */
@@ -1514,7 +1514,7 @@ static void run_call(bool ptt, size_t waking_chunks)
     bool ended = false;
     int64_t caption_until = 0;
 #if CONFIG_MUSE_VOICE_SOFTWARE_AEC
-    int64_t aec_log_us = 0;
+    int64_t aec_log_us = 0, aec_drop_log_us = 0;
 #endif
 #if CONFIG_LV_USE_SNAPSHOT
     int64_t last_write = 0, longest_write_gap = 0;
@@ -1686,7 +1686,10 @@ static void run_call(bool ptt, size_t waking_chunks)
                         memset(clean, 0, clean_n * sizeof(int16_t));
                     }
                 }
-                muse_voice_call_audio(clean, clean_n);
+                if (!muse_voice_call_audio(clean, clean_n) && now - aec_drop_log_us >= 1000000) {
+                    aec_drop_log_us = now;
+                    ESP_LOGW(TAG, "aec mic dropped (s_in full)");
+                }
             }
         }
 #endif

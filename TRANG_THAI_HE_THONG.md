@@ -1,6 +1,6 @@
 # Trạng thái Dự án & Hệ thống — Muse Gadget (ESP32-S3 Custom ST7789)
 
-> Cập nhật lần cuối: **04/12/2026 — 13:03 (GMT+7)**
+> Cập nhật lần cuối: **04/12/2026 — 19:48 (GMT+7)**
 
 ---
 
@@ -13,10 +13,10 @@
     - `SCLK = GPIO 12`, `MOSI = GPIO 11`, `RST = GPIO 8`, `DC = GPIO 9`, `CS = GPIO 10`, `BL = GPIO 4` (PWM `LEDC_CHANNEL_0`, 5 kHz)
     - Xung SPI `20 MHz`, buffer DMA `20` dòng, Avatar tự căn `180 px` để hiển thị rõ trạng thái và các thành phần giao diện.
     - Di chuyển vị trí biểu tượng micro (`talk_hint`) sang góc dưới bên phải (`LV_ALIGN_BOTTOM_RIGHT, -10, -6`) để không đè vào vùng phụ đề giữa màn hình.
-  - **Âm thanh I2S song công trên `I2S_NUM_0`** (16 kHz, 32-bit slot, Philips standard, DMA `4 × 160` frames = **40 ms** vòng TX/RX thay cho mặc định `6 × 240 = 90 ms` để giảm ~50 ms độ trễ phần cứng và cắt tiếng loa ngay khi nói chen):
+  - **Âm thanh I2S song công trên `I2S_NUM_0`** (16 kHz, chuẩn `I2S_DATA_BIT_WIDTH_32BIT`, `I2S_MCLK_MULTIPLE_512`, Philips standard, DMA `6 × 160` frames = **60 ms** vòng TX/RX; `spk_write()` dịch trái `((int32_t)in[i]) << 16`, `mic_read()` dịch phải `buf[i] >> 16` để tránh lỗi đệm bit `16-in-32` của ESP32-S3 TX và chống hụt DMA khi chạy AEC):
     - Dùng chung clock: `BCLK/SCK = GPIO 42`, `WS/LRC = GPIO 2`
     - **Micro INMP441** (`L/R → GND`, Left slot 0, lọc DC + `MIC_GAIN_OFFSET_DB = 15` → mức mặc định `30 dB` tương đương **15 dB thực tế**, hạ nền ồn phòng xuống ~`-27,5 dBFS` để VAD phía server cắt lượt nhanh & dứt khoát hơn): `SD/DIN = GPIO 1`
-    - **Loa MAX98357A** (âm lượng mặc định mới **40%**): `DIN/DOUT = GPIO 41`, **`SD = GPIO 39`** (`audio_power()` kéo `HIGH` 3.3V khi bật loa, `LOW` khi tắt nguồn/nghỉ), **`GAIN = GPIO 40`** (kéo `LOW` = **+12 dB**, an toàn cho cả `Vin 5V` và `3.3V`).
+    - **Loa MAX98357A** (âm lượng mặc định & NVS đã nâng lên mức tối đa **100%**): `DIN/DOUT = GPIO 41`, **`SD = GPIO 39`** (`init()` kéo `LOW` trước `phy_init` rồi `audio_power()` kéo `HIGH` 3.3V khi bật loa, kéo `LOW` khi tắt nguồn/nghỉ), **`GAIN = GPIO 40`** (kéo `LOW` = **+12 dB**, mức gain phần cứng cao nhất điều khiển qua GPIO trên MAX98357A). `init()` cũng giữ đèn nền `LCD_BL` (`GPIO 4`) ở `LOW` cho tới khi `display_start()` chạy để giảm dòng đỉnh khi hiệu chuẩn Wi-Fi.
     - Đã sửa `spk_write()` bỏ `portMAX_DELAY`, chuyển sang timeout **1000 ms** (`pdMS_TO_TICKS(1000)`) và kiểm tra đủ số byte ghi (`wrote == (size_t)size`) để tránh treo cứng `voice_task` nếu DMA I2S bị kẹt.
     - Đã sửa tràn buffer log trong `muse_audio_loopback_test()` (`esp32/components/muse/muse_audio.c`: mở rộng `char line[384]` và giới hạn chỉ số `len`).
   - **Nút nhấn BOOT (Push-to-Talk):** `GPIO 0` (active low).
@@ -32,8 +32,8 @@
     - Sau khi ghi âm (`LISTENING` → `THINKING`), màn hình **không còn ẩn avatar để sang màn hình chờ**, mà **giữ nguyên avatar Muse với emotion `THINKING`** (tay chống cằm, mắt ngước lên, chấm suy nghĩ, thanh tiến trình chạy và dải trạng thái gọn bên dưới).
     - Khi Muse bắt đầu trả về nội dung (`MUSE_MODE_SPEAKING`), màn hình `240×240` mới tự động chuyển sang **hiển thị văn bản toàn màn hình (`23 × 11` cột/dòng)** hỗ trợ đầy đủ dấu tiếng Việt, sau đó tự quay lại avatar khi xong lượt.
   - `CONFIG_MUSE_RESEND_NOTES=y`: Giữ bản ghi trong PSRAM nếu thực sự mất kết nối mạng và tự gửi lại khi online lại (`5s / 15s / 30s / 60s`).
-  - `CONFIG_MUSE_DEFAULT_VOLUME=40`, `CONFIG_MUSE_DEFAULT_SLEEP_S=0`: Giảm âm lượng mặc định xuống 40% để tránh sụt áp 5V khi nhấn giữ `BOOT` (`GPIO 0`); giữ màn hình luôn sáng.
-  - **Chống sụt áp Wi-Fi trên cổng USB / Hub:** **`CONFIG_ESP_PHY_MAX_WIFI_TX_POWER=13`** (giới hạn công suất phát Wi-Fi ở 13 dBm / ~20 mW, loại bỏ `Brownout detector` và lỗi nhiễu PSRAM khi cắm qua hub).
+  - `CONFIG_MUSE_DEFAULT_VOLUME=100`, `CONFIG_MUSE_DEFAULT_SLEEP_S=0`: Đưa âm lượng loa mặc định lên mức tối đa **100%** (kết hợp `MAX98357A GAIN=GPIO40 LOW` **+12 dB**); giữ màn hình luôn sáng.
+  - **Chống sụt áp Wi-Fi trên cổng USB / Hub:** **`CONFIG_ESP_PHY_MAX_WIFI_TX_POWER=10`** (giới hạn công suất phát Wi-Fi ở 10 dBm / ~10 mW kèm **`CONFIG_ESP_PHY_REDUCE_TX_POWER=y`** và tắt `LCD_BL`/`AMP_SD` trong `init()` trước `phy_init` để giảm tối đa dòng đỉnh khi khởi động).
   - **Chế độ gọi điện trực tiếp (Realtime Voice Call):**
     - `CONFIG_MUSE_REALTIME_VOICE=y` (mặc định `CONFIG_MUSE_REALTIME_VOICE_APP_ID="hatch-web"`), **`CONFIG_MUSE_REALTIME_VOICE_GREETING=n`** (nghe ngay lập tức khi bấm `BOOT`, không mất 5–8 giây chờ câu chào).
     - `CONFIG_MUSE_REALTIME_VOICE_IDLE_S=300` (im lặng 5 phút mới tự cúp), `CONFIG_MUSE_REALTIME_VOICE_MAX_S=7200` (tối đa 2 giờ mỗi cuộc gọi, phụ thuộc giới hạn phía máy chủ).
@@ -42,8 +42,8 @@
       - `esp32/components/muse/muse_ui.c`: thêm `!muse_voice_in_call()` vào `set_full_reply()`, giữ nguyên avatar Muse mượt trên màn hình suốt cuộc gọi (Voice Note giữ nút `BOOT` vẫn hiển thị text tiếng Việt toàn màn hình bình thường).
       - `esp32/components/muse/muse_voice.c`: khôi phục `caption_until = now + 600000` (600 ms đồng bộ theo loa, không giữ 8 giây như chế độ đọc chữ).
     - **Khử vọng phần mềm song công toàn phần (ESP-SR Software AEC — cho phép nói chen trực tiếp khi Muse đang nói):**
-      - `esp32/devices/sdkconfig.muse-custom-st7789`, `esp32/devices/sdkconfig.espressif-s3-devkitc-1`: bật **`CONFIG_MUSE_VOICE_SOFTWARE_AEC=y`**, **`CONFIG_MUSE_VOICE_AEC_REF_DELAY_CHUNKS=1`** (`20 ms` tham chiếu đồng bộ với vòng I2S DMA `40 ms` trong cửa sổ 128 ms của bộ lọc thích ứng `filter_length=4`).
-      - `esp32/components/muse/muse_voice.c`: bật `muse_aec_start()` cho cuộc gọi hands-free (giữ mic mở song song khi loa đang phát để gửi phần giọng nói đã lọc tiếng vọng thẳng lên VAD phía server mà không bị khóa mic 260 ms như half-duplex), tăng stack `voice_task` trong PSRAM lên `10240` bytes khi bật AEC, thu gọn hằng số fallback half-duplex xuống `CALL_SPEAKER_LAG_US=40 ms` và `CALL_TAIL_US=120 ms`, đồng thời bổ sung log `aec playout: raw ... -> clean ... dBFS` khi có âm thanh ra loa.
+      - `esp32/devices/sdkconfig.muse-custom-st7789`, `esp32/devices/sdkconfig.espressif-s3-devkitc-1`: bật **`CONFIG_MUSE_VOICE_SOFTWARE_AEC=y`**, **`CONFIG_MUSE_VOICE_AEC_REF_DELAY_CHUNKS=2`** (`40 ms` tham chiếu đồng bộ với vòng I2S DMA `60 ms` trong cửa sổ 128 ms của bộ lọc thích ứng `filter_length=4`).
+      - `esp32/components/muse/muse_voice.c` & `muse_aec.c`: bật `muse_aec_start()` cho cuộc gọi hands-free (giữ mic mở song song khi loa đang phát để gửi phần giọng nói đã lọc tiếng vọng thẳng lên VAD phía server mà không bị khóa mic 260 ms như half-duplex), tăng stack `voice_task` trong PSRAM lên `10240` bytes khi bật AEC, cập nhật fallback half-duplex `CALL_SPEAKER_LAG_US=60 ms` và `CALL_TAIL_US=120 ms`, đồng thời bổ sung đo thống kê thời gian `aec_process()` (`software AEC stats`), log `aec playout: raw ... -> clean ... dBFS` và cảnh báo `aec mic dropped (s_in full)`.
       - `esp32/components/muse/muse_voice_call.cpp`: hạ jitter buffer mở tiếng `v_buffering` từ `20 ms` xuống **`10 ms`** (I2S TX DMA `40 ms` đã đệm phần cứng ổn định).
     - **Tối ưu độ trễ gọi điện Realtime đạt tốc độ 1:1 thời gian thực:**
       - `esp32/components/muse/muse_chat_session.cpp`: bật **`TCP_NODELAY`** trên socket kết nối VM, thay `ws_send_binary()` (từng xé gói frame audio 40 ms thành nhiều `esp_tls_conn_write()` nhỏ lẻ) bằng **`ws_send_frame_inplace()`** gửi toàn bộ khung WebSocket trong **1 TLS record duy nhất** (gom cả pong trả lời), dùng cơ chế xả burst downlink theo thời gian trong `poll_socket()` khi đang gọi (`limit=16` frame hoặc tối đa `25 ms` mỗi lượt sau `budget >= 1`) để không tích tụ backlog nhận về mà vẫn không làm nghẽn mic, và hạ `hatch_task` wait xuống `1 ms`.
@@ -58,7 +58,7 @@
 ### 1.3. Môi trường Build, SDK Token & Nạp Firmware
 - **Thư mục dự án:** `D:\MUSEAIESP` (ESP-IDF v6.0.3 tại `C:\Users\Longvip\.espressif\v6.0.3\esp-idf`).
 - **SDK Token:** (`48 chars`, `sha256: 58992885`) vẫn được giữ nguyên an toàn trong `C:\Users\Longvip\.espressif\build-muse\sdkconfig.local` (cũng có bản ở `D:\MUSEAIESP\esp32\build-muse-custom-st7789\sdkconfig.local`).
-- **Build & Flash:** Biên dịch đầy đủ (`Compile time: Dec  4 2026 12:57:09`, liên kết `espressif/esp-sr` 2.5.2 & `muse_aec.c.obj`) ra `C:\Users\Longvip\.espressif\build-muse\muse-gadget.bin` (`2,297,856` bytes / `0x231000`, `45%` app trống) và đã nạp thành công lên **`COM7`** (`1520609` compressed, `Hash of data verified`). Trạng thái NVS hiện tại: **`speaker=true`**, `volume=40`, `mic_gain=30`.
+- **Build & Flash:** Biên dịch (`Compile time: Dec  4 2026 18:51:48`, I2S 32-bit + `CONFIG_MUSE_DEFAULT_VOLUME=100` + `TX_POWER=10 dBm`) ra `C:\Users\Longvip\.espressif\build-muse\muse-gadget.bin` (`2,297,856` bytes / `0x231000`, `45%` app trống) và đã nạp thành công lên **`COM7`** (`1521181` compressed, `Hash of data verified`). Trạng thái NVS hiện tại: **`speaker=true`**, **`volume=100`**, `mic_gain=30`.
 
 ---
 

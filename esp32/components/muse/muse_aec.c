@@ -23,6 +23,7 @@
 #include "esp_aec.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "sdkconfig.h"
 
 #include "muse_audio.h"
@@ -48,11 +49,19 @@ struct muse_aec {
     int16_t *ref_delay;
     size_t used;
     size_t delay_slot;
+    uint32_t frames;
+    int64_t total_us;
+    int64_t max_us;
 };
 
 void muse_aec_stop(muse_aec_t *a)
 {
     if (!a) return;
+    if (a->frames) {
+        ESP_LOGI(TAG, "software AEC stats: %lu frames, avg %.2f ms, max %.2f ms",
+                 (unsigned long)a->frames, (double)a->total_us / (1000.0 * a->frames),
+                 (double)a->max_us / 1000.0);
+    }
     if (a->handle) aec_destroy(a->handle);
     free(a->mic_frame);
     free(a->ref_frame);
@@ -109,7 +118,12 @@ size_t muse_aec_feed(muse_aec_t *a, const int16_t *mic,
         a->used += take;
         offset += take;
         if (a->used == AEC_FRAME) {
+            int64_t t0 = esp_timer_get_time();
             aec_process(a->handle, a->mic_frame, a->ref_frame, a->out_frame);
+            int64_t dt = esp_timer_get_time() - t0;
+            a->frames++;
+            a->total_us += dt;
+            if (dt > a->max_us) a->max_us = dt;
             a->used = 0;
             result = AEC_FRAME;
         }
