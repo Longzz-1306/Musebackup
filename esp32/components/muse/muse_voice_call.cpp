@@ -80,7 +80,7 @@ extern "C" {
 static const char *TAG = "muse_call";
 
 #define CALL_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 6)      /* 6 s of held audio while a PTT call connects */
-#define HANDS_FREE_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 2) /* 2 s of mic backlog in a hands-free call */
+#define HANDS_FREE_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 3) /* 3 s of mic backlog (covers ~1.7 s connect window) */
 #define DEFER_SAMPLES (MUSE_VC_MIC_RATE * 5)          /* 5 s of reply waiting for its turn or a release */
 #define PTT_TAIL_MS 1000                              /* quiet after held audio that's still the turn */
 
@@ -99,7 +99,7 @@ static const char *TAG = "muse_call";
 #define CLEANUP_KEEP_US (10 * 60 * 1000000LL)  /* then it's dropped, tried or not */
 #define MIC_PIECE 320
 #define QUIET_STEP_US (1000000LL * MIC_PIECE / MUSE_VC_MIC_RATE)   /* one piece of quiet: 20 ms */
-#define LINES_PER_POLL 8
+#define LINES_PER_POLL 4
 #if CONFIG_MUSE_SMALL_FULL_REPLY
 #define EV_TEXT 400
 #define CALL_CAPTION_PAGE 220
@@ -758,11 +758,14 @@ static uint32_t newest_gen(void)
     return s_pending_gen ? s_pending_gen : s_call_gen;
 }
 
-/* A push-to-talk call is waiting to start or running: its held audio stays in s_in. */
-static bool ptt_keeps_audio(void)
+/* A call waiting to start or connecting keeps its early mic audio in s_in so
+ * callers can speak immediately on button press instead of losing the ~1.7 s
+ * connect window; PTT calls also keep audio while live. */
+static bool call_keeps_audio(void)
 {
-    return s_ptt && (s_pending_gen || s_call.state == MUSE_VC_OPENING || s_call.state == MUSE_VC_CONNECTING ||
-                     s_call.state == MUSE_VC_LIVE);
+    return !end_requested() &&
+           (s_pending_gen || s_call.state == MUSE_VC_OPENING || s_call.state == MUSE_VC_CONNECTING ||
+            (s_ptt && s_call.state == MUSE_VC_LIVE));
 }
 
 /* Drops what an earlier call left in s_in, ahead of this call's first byte. */
@@ -1179,6 +1182,9 @@ static void on_line(void *ctx, const char *line, size_t len)
         }
         break;
     }
+    case MUSE_VC_EV_INPUT_SUPPRESSED:
+        ESP_LOGW(TAG, "call input_suppressed");
+        break;
     case MUSE_VC_EV_STOP:
         ESP_LOGI(TAG, "session_control stop");
         break;
@@ -1286,8 +1292,19 @@ static bool pump_ptt(int64_t now)
 
 static bool pump_mic(int64_t now)
 {
-    if (ptt_keeps_audio() && s_call.state != MUSE_VC_LIVE) {
-        drop_before_call();   /* held audio waits for the call */
+    if (call_keeps_audio() && s_call.state != MUSE_VC_LIVE) {
+        drop_before_call();   /* early audio waits for the call to go live */
+        if (!s_ptt) {
+            /* Keep only the most recent 600 ms while connecting so button
+             * clicks and connect-time noise don't backlog TCP on live. */
+            const size_t keep_bytes = MUSE_VC_MIC_RATE * 2 * 400 / 1000;
+            while (xStreamBufferBytesAvailable(s_in) > keep_bytes) {
+                size_t excess = xStreamBufferBytesAvailable(s_in) - keep_bytes;
+                if (!in_receive(s_mic, excess < sizeof(s_mic) ? excess : sizeof(s_mic))) {
+                    break;
+                }
+            }
+        }
         return true;
     }
     if (s_ptt && s_call.state == MUSE_VC_LIVE && !s_call.held && s_media_id) {

@@ -406,6 +406,81 @@ static void talk_button(unsigned ev)
     talk_input(ev, !(ev & MUSE_BTN_TALK_HELD));
 }
 
+#if CONFIG_MUSE_BOARD_CUSTOM_ST7789 && CONFIG_MUSE_REALTIME_VOICE
+#define TRIPLE_TAP_WINDOW_US (450 * 1000LL)
+
+static int s_boot_taps;
+static bool s_boot_held;
+static bool s_boot_swallow_rel;
+static int64_t s_boot_deadline_us;
+
+/* Flushes a pending single or double BOOT tap once the triple-tap window closes. */
+static void custom_boot_talk_tick(int64_t now_us)
+{
+    if (!s_boot_taps || now_us < s_boot_deadline_us) {
+        return;
+    }
+    int taps = s_boot_taps;
+    s_boot_taps = 0;
+    s_boot_deadline_us = 0;
+    if (taps == 1) {
+        if (s_boot_held) {
+            s_boot_held = false;
+            talk_button(MUSE_BTN_TALK_PRESS);
+        } else {
+            talk_button(MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_RELEASE);
+        }
+    } else if (s_boot_held) {
+        s_boot_swallow_rel = true;
+        s_boot_held = false;
+    }
+}
+
+/* Counts 3 quick BOOT taps when idle to toggle BLE Phone setup; passes calls/menus/wake straight through. */
+static void custom_boot_talk_event(unsigned ev)
+{
+    int64_t now = esp_timer_get_time();
+    bool press = (ev & MUSE_BTN_TALK_PRESS) != 0;
+    bool release = (ev & MUSE_BTN_TALK_RELEASE) != 0;
+
+    if (!s_boot_taps && !s_boot_swallow_rel &&
+        (s_talk_down || muse_voice_in_call() || atomic_load(&s_call_pending) ||
+         muse_state_asleep() || muse_menu_is_open() ||
+         muse_link_state() == MUSE_LINK_CONFIRM)) {
+        talk_button(ev);
+        return;
+    }
+
+    if ((s_boot_held || s_boot_swallow_rel) && release) {
+        s_boot_held = false;
+        s_boot_swallow_rel = false;
+        s_talk_released_us = now;
+        release = false;
+    }
+
+    if (press && !s_boot_held && !s_boot_swallow_rel) {
+        muse_state_poke();
+        if (++s_boot_taps >= 3) {
+            s_boot_taps = 0;
+            s_boot_deadline_us = 0;
+            s_boot_held = false;
+            s_boot_swallow_rel = true;
+            ESP_LOGI(TAG, "boot triple-press: toggling phone setup");
+            toggle_phone_setup();
+        } else {
+            s_boot_deadline_us = now + TRIPLE_TAP_WINDOW_US;
+            s_boot_held = true;
+        }
+    }
+
+    if ((s_boot_held || s_boot_swallow_rel) && release) {
+        s_boot_held = false;
+        s_boot_swallow_rel = false;
+        s_talk_released_us = now;
+    }
+}
+#endif
+
 /* Keyboard menus don't repurpose Space/GO as Select. Navigation wakes the
  * screen without accidentally changing a setting; Enter can confirm pairing. */
 static void keyboard_buttons(unsigned ev)
@@ -761,10 +836,15 @@ static void input_task(void *arg)
         if (ev & (MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_RELEASE)) {
             ESP_LOGI(TAG, "talk key:%s%s", ev & MUSE_BTN_TALK_PRESS ? " press" : "",
                      ev & MUSE_BTN_TALK_RELEASE ? " release" : "");
-#if !CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+#if CONFIG_MUSE_BOARD_CUSTOM_ST7789 && CONFIG_MUSE_REALTIME_VOICE
+            custom_boot_talk_event(ev);
+#elif !CONFIG_MUSE_BOARD_SENSECAP_WATCHER
             talk_button(ev);
 #endif
         }
+#if CONFIG_MUSE_BOARD_CUSTOM_ST7789 && CONFIG_MUSE_REALTIME_VOICE
+        custom_boot_talk_tick(esp_timer_get_time());
+#endif
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
         watcher_buttons(ev);
 #endif
@@ -1103,6 +1183,14 @@ static bool console_command(char *line, bool whole)
         set_face(line + 5);
         return true;
     }
+#if CONFIG_MUSE_BOARD_CUSTOM_ST7789 && CONFIG_MUSE_REALTIME_VOICE
+    if (!strcmp(line, "boot.tap")) {
+        muse_input_touch_talk(true);
+        vTaskDelay(pdMS_TO_TICKS(50));
+        muse_input_touch_talk(false);
+        return true;
+    }
+#endif
     if (strncmp(line, "chat", 4) != 0) {
         return false;
     }

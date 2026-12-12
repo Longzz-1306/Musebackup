@@ -765,6 +765,7 @@ void muse_vc_resampler_init(muse_vc_resampler_t *r, int in_rate, int out_rate)
     r->step = (uint32_t)((((uint64_t)in_rate << 16) + (uint64_t)out_rate - 1) / (uint64_t)out_rate);
     r->pos = 0;
     r->prev = 0;
+    memset(r->lpf, 0, sizeof(r->lpf));
 }
 
 size_t muse_vc_resample_bound(int in_rate, int out_rate, size_t n)
@@ -876,6 +877,23 @@ size_t muse_vc_uplink_push(muse_vc_uplink_t *u, const int16_t *pcm16, size_t n, 
     return used;
 }
 
+static void lpf_24k_inplace(int16_t hist[4], int16_t *pcm, size_t n)
+{
+    /* 5-tap symmetric linear-phase FIR LPF @ 24 kHz (~6 kHz -3 dB, -34 dB @ 12 kHz)
+     * to suppress 8-12 kHz aliasing before 24->16 kHz decimation. */
+    for (size_t i = 0; i < n; i++) {
+        int32_t x0 = pcm[i];
+        int32_t y = (-1475 * (int32_t)hist[0] + 8028 * (int32_t)hist[1] +
+                     19661 * (int32_t)hist[2] + 8028 * (int32_t)hist[3] -
+                     1475 * x0 + 16384) >> 15;
+        hist[0] = hist[1];
+        hist[1] = hist[2];
+        hist[2] = hist[3];
+        hist[3] = (int16_t)x0;
+        pcm[i] = (int16_t)(y > 32767 ? 32767 : (y < -32768 ? -32768 : y));
+    }
+}
+
 long muse_vc_decode_audio(muse_vc_resampler_t *down, muse_vc_span_t b64, uint8_t *scratch, size_t scratch_cap,
                           int16_t *out, bool *audible)
 {
@@ -891,6 +909,7 @@ long muse_vc_decode_audio(muse_vc_resampler_t *down, muse_vc_span_t b64, uint8_t
         memcpy(scratch + 2 * i, &v, sizeof(v));
     }
     *audible = muse_vc_peak(pcm, samples) >= MUSE_VC_AUDIBLE_PEAK;
+    lpf_24k_inplace(down->lpf, pcm, samples);
     return (long)muse_vc_resample(down, pcm, samples, out);
 }
 
@@ -1781,8 +1800,8 @@ bool muse_vc_admission(const char *call_id, const char *device_id, bool greeting
         return false;
     }
     int n = snprintf(out, cap,
-                     "{\"type\":\"hatch.voice.call.start\",\"call_id\":\"%s\",\"call_media_type\":\"audio\","
-                     "\"device\":\"mcu-wearable\"%s%s%s,\"proactive_greeting_enabled\":%s}\n",
+                     "{\"type\":\"hatch.voice.call.start\",\"call_id\":\"%s\",\"call_media_type\":\"audio\""
+                     "%s%s%s,\"proactive_greeting_enabled\":%s}\n",
                      id, dev[0] ? ",\"device_id\":\"" : "", dev, dev[0] ? "\"" : "", greeting ? "true" : "false");
     return n > 0 && (size_t)n < cap;
 }

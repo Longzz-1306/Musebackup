@@ -170,6 +170,15 @@ bool muse_voice_ptt_enabled(void)
 #endif
 }
 
+static bool call_only_mode(void)
+{
+#if CONFIG_MUSE_BOARD_CUSTOM_ST7789 && CONFIG_MUSE_REALTIME_VOICE
+    return true;
+#else
+    return false;
+#endif
+}
+
 void muse_voice_shutdown(int wait_ms)
 {
     /* Input-task callers publish only this signal. The voice task owns the
@@ -1545,6 +1554,9 @@ static void run_call(bool ptt, size_t waking_chunks)
             c.awaiting |= muse_voice_call_audio(s_chunk, MUSE_AUDIO_CHUNK);
         }
     } else muse_voice_call_start();
+    /* Pre-fill TX DMA by 20 ms inside the 60 ms ring so 1:1 read/write
+     * pacing never rides on an empty TX queue and triggers auto_clear gaps. */
+    muse_audio_write(silence, MUSE_AUDIO_CHUNK);
     while (!ended) {
         call_input(&c);
         unsigned press = c.press;
@@ -1606,7 +1618,7 @@ static void run_call(bool ptt, size_t waking_chunks)
         }
         bool mic = captured && !c.hung_up && !c.server_hold && c.input_epoch == muse_input_call_epoch();
         if (ptt) mic = mic && capture_window && (c.held || c.release_until) && press == c.press && status.capture;
-        else mic = mic && c.live &&
+        else mic = mic &&
 #if CONFIG_MUSE_VOICE_SOFTWARE_AEC
                    !aec &&
 #endif
@@ -1622,12 +1634,12 @@ static void run_call(bool ptt, size_t waking_chunks)
         bool show_mic = mic && c.live && (!ptt || c.held);
 #if CONFIG_MUSE_VOICE_SOFTWARE_AEC
         /* AEC sends its cleaned frames below, so `mic` is false in this
-         * mode. Keep the listening meter responsive when playback is idle.
-         * Audio the call may not take (a server hold, say) reaches AEC as
-         * silence, so none of it is sent in a later frame. */
-        bool aec_mic = aec && captured && c.live && !c.hung_up && !c.server_hold &&
+         * mode. Capture starts immediately during CONNECTING so opening words
+         * buffer in s_in and burst up as soon as the call goes live. Audio the
+         * call may not take (a server hold, say) reaches AEC as silence. */
+        bool aec_mic = aec && captured && !c.hung_up && !c.server_hold &&
                        c.input_epoch == muse_input_call_epoch();
-        if (aec_mic) show_mic = true;
+        if (aec_mic && c.live) show_mic = true;
 #endif
         float mic_level = show_mic ? muse_audio_level(s_chunk, MUSE_AUDIO_CHUNK) : 0;
         if (s_monitor) s_monitor_db = show_mic ? muse_audio_dbfs(s_chunk, MUSE_AUDIO_CHUNK) : -100.0f;
@@ -1881,6 +1893,13 @@ static void voice_task(void *arg)
             synthetic = ev_synthetic(&ev);
         }
         bool ptt = muse_voice_ptt_enabled();
+        bool call_only = call_only_mode();
+        if (wake && call_only) {
+            /* Call-only mode: a waking press only wakes the screen. */
+            muse_input_clear_call_pending(s_press_mark);
+            pre_reset();
+            continue;
+        }
         if (wake && ptt && !ptt_held_on_waking()) {
             /* A tap: it only woke Muse. A press posted since keeps its own mark. */
             muse_input_clear_call_pending(s_press_mark);
@@ -1913,9 +1932,9 @@ static void voice_task(void *arg)
         }
         muse_wifi_power(MUSE_WIFI_FULL);
 #if CONFIG_MUSE_REALTIME_VOICE
-        if (ptt && !synthetic) {   /* a wake word turn is a voice note, not a call */
+        if ((ptt || call_only) && !synthetic) {   /* a wake word turn is a voice note, not a call */
             pending_down = false;
-            if (muse_voice_call_ready()) run_call(true, wake ? s_pre_fill : 0);
+            if (muse_voice_call_ready()) run_call(ptt, (ptt && wake) ? s_pre_fill : 0);
             else {
                 muse_input_clear_call_pending(s_press_mark);
                 if (!muse_wifi_connected()) muse_wifi_apply();

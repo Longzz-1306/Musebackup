@@ -58,9 +58,9 @@ CONFIG_MUSE_LATIN_FONT=y
 # Automatically resend voice notes until Muse acknowledges them (5s/15s/30s/60s).
 CONFIG_MUSE_RESEND_NOTES=y
 
-# Max default speaker volume (100%) and disable auto-sleep (always-on display).
-# Uses stable 5V power; MAX98357A GAIN GPIO40=LOW (+12 dB) is already max GPIO gain.
-CONFIG_MUSE_DEFAULT_VOLUME=100
+# Default speaker volume (65%) with 260 Hz HPF + smooth DRC/peak limiter (-8.4 dBFS ceiling)
+# paired with MAX98357A GAIN GPIO40 FLOAT (+9 dB) on 5V for clean loudness without clipping.
+CONFIG_MUSE_DEFAULT_VOLUME=65
 CONFIG_MUSE_DEFAULT_SLEEP_S=0
 
 # Live realtime voice calls with Muse (tap BOOT to call/hang up; hold BOOT for voice note).
